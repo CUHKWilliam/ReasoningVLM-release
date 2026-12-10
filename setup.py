@@ -1,0 +1,31 @@
+from setuptools import find_packages, setup
+
+setup(
+    name="reasoning-vlm",
+    version="0.1.0",
+    description="Multi-step online GRPO training for Qwen2.5-VL robotic manipulation in SimplerEnv",
+    long_description=open("README.md", "r", encoding="utf-8").read(),
+    long_description_content_type="text/markdown",
+    license="Apache-2.0",
+    package_dir={"": "src"},
+    packages=find_packages("src"),
+    python_requires=">=3.10",
+    install_requires=[
+        "accelerate>=1.2.1",
+        "datasets>=3.2.0",
+        "deepspeed==0.15.4",
+        "einops>=0.8.0",
+        "huggingface-hub>=0.27.0,<1.0",
+        "numpy>=1.24.0,<2.0",
+        "opencv-python-headless>=4.9.0",
+        "packaging>=23.0",
+        "pillow>=10.0.0",
+        "qwen-vl-utils>=0.0.10",
+        "safetensors>=0.4.5",
+        "scipy>=1.11.0",
+        "sentencepiece>=0.2.0",
+        "trl>=0.15.0",
+        "vllm>=0.7.2",
+        "wandb>=0.19.1",
+    ],
+)

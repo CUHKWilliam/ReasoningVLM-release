@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Environment & secrets
+.env
+.venv/
+venv/
+third_party/
+
+# Runtime artifacts, logs, IPC, checkpoints
+outputs/
+output/
+save_data*/
+image_tmp/
+.vllm_comm/
+communication*.pkl
+communication_lock*.txt
+wandb/
+*.png
+*.jpg
+*.mp4
+*.log

@@ -1,0 +1,26 @@
+# Core VLM + GRPO training dependencies
+# Verified on NVIDIA RTX PRO 5000 Blackwell (Python 3.10 + PyTorch 2.7.0+cu128):
+transformers==4.53.2
+trl==0.15.2
+vllm==0.9.2
+accelerate>=1.2.1
+deepspeed>=0.15.4
+datasets>=3.2.0
+peft>=0.14.0
+qwen-vl-utils>=0.0.10
+einops>=0.8.0
+safetensors>=0.4.5
+sentencepiece>=0.2.0
+packaging>=23.0
+hf_transfer>=0.1.4
+huggingface-hub>=0.27.0,<1.0
+wandb>=0.19.1
+
+# Robotics / Vision / Geometry (setuptools<81 required by sapien==2.2.2 pkg_resources)
+setuptools<81
+numpy>=1.24.0,<2.0
+scipy>=1.11.0
+opencv-python-headless>=4.9.0
+pillow>=10.0.0
+imageio>=2.34.0
+openai>=1.50.0
