@@ -27,14 +27,16 @@ ReasoningVLM/
 │   ├── zero3.yaml / zero2.yaml / ddp.yaml
 ├── scripts/
 │   ├── setup_env.sh                # One-shot Conda + PyTorch + vLLM + SimplerEnv setup
-│   ├── dist_run_vllm_services.sh   # Launch distributed vLLM + SimplerEnv rollout workers
+│   ├── generate_sft_data.py        # Stage 1: Teacher trajectory generator (Qwen2.5-VL + DeepSeek) for SFT
+│   ├── train_sft_simpler.sh        # Stage 2: Multi-GPU DeepSpeed SFT warm-start launcher
+│   ├── dist_run_vllm_services.sh   # Stage 3a: Launch distributed vLLM + SimplerEnv rollout workers
 │   ├── run_vllm_service.py         # Single worker process (vLLM generation + SimplerEnv env)
-│   ├── train_vlm_simpler.sh        # Multi-GPU DeepSpeed GRPO training launcher
+│   ├── train_vlm_simpler.sh        # Stage 3b: Multi-GPU DeepSpeed online GRPO training launcher
 │   ├── test_vlm_simpler.sh         # Multi-turn evaluation via GRPOTrainer (--is_test true)
-│   ├── eval_single_scene.py        # Standalone single-GPU vLLM evaluation on SimplerEnv
-│   └── generate_sft_data.py        # Teacher trajectory generator (Qwen2.5-VL + DeepSeek) for SFT
+│   └── eval_single_scene.py        # Standalone single-GPU vLLM evaluation on SimplerEnv
 ├── src/open_r1/
-│   ├── grpo_vllm.py                # Main GRPO training/eval entry point
+│   ├── sft_vlm.py                  # Stage 2 multi-turn Qwen2.5-VL SFT trainer (assistant-only loss)
+│   ├── grpo_vllm.py                # Stage 3 main GRPO training/eval entry point
 │   ├── reward_simpler.py           # SimplerEnv prompt builder, 10D->7D controller, reward
 │   └── trainer/
 │       ├── grpo_trainer_vllm.py    # Multi-step online Qwen2VLGRPOTrainer
@@ -93,9 +95,9 @@ python -c "import torch, transformers, trl, vllm, simpler_env, open_r1; print('C
 
 ## Usage
 
-### 1. (Optional) Generate SFT Warm-Start Data
+### 1. Stage 1 — Generate SFT Warm-Start Data
 
-Configure API keys from `.env.example`:
+Configure teacher API keys from `.env.example` (uses Qwen2.5-VL for scene description + DeepSeek for geometric `<think>` / `ACTION: np.array([...])` trajectory generation in SimplerEnv):
 ```bash
 export DASHSCOPE_API_KEY="your_key"
 export DEEPSEEK_API_KEY="your_key"
@@ -106,11 +108,29 @@ python scripts/generate_sft_data.py \
     --save_dir ./outputs/sft_data
 ```
 
-### 2. Multi-Step Online GRPO Training (Recommended 8-GPU Split)
+Each rollout is saved to `./outputs/sft_data/<ep_idx>.json` (multi-turn `system` / `user` / `assistant` messages) with corresponding RGB frames under `./outputs/sft_data/img/`.
+
+### 2. Stage 2 — Multi-Turn SFT Warm-Start Training
+
+Fine-tune `Qwen2.5-VL-7B-Instruct` on the generated multi-turn trajectories with assistant-only cross-entropy loss (`src/open_r1/sft_vlm.py`), so the policy reliably outputs `<think>...</think><answer>...ACTION: np.array([...])...</answer>` before online RL:
+
+```bash
+MODEL_PATH=Qwen/Qwen2.5-VL-7B-Instruct \
+DATA_DIR=./outputs/sft_data \
+OUTPUT_DIR=./outputs/qwen2.5_vl_7b_sft_simpler \
+TRAIN_GPUS=0,1,2,3 NPROC_PER_NODE=4 \
+bash scripts/train_sft_simpler.sh
+```
+
+Common SFT overrides: `LEARNING_RATE=1e-5`, `NUM_EPOCHS=3`, `GRAD_ACCUM=4`, `MAX_LENGTH=4096`, `ATTN_IMPL=sdpa` (if `flash_attention_2` is unavailable).
+
+### 3. Stage 3 — Multi-Step Online GRPO Training (Recommended 8-GPU Split)
+
+Start from the Stage-2 SFT checkpoint (`./outputs/qwen2.5_vl_7b_sft_simpler`).
 
 In **Terminal 1**, start the distributed vLLM + SimplerEnv rollout workers (default: GPUs `4,5,6,7`, 4 workers):
 ```bash
-MODEL_ID=/path/to/Qwen2.5-VL-7B-sft-simpler \
+MODEL_ID=./outputs/qwen2.5_vl_7b_sft_simpler \
 SIMPLER_ENV_NAMES="google_robot_move_near_v0" \
 GPU_OFFSET=4 NUM_PROCESSES=4 \
 bash scripts/dist_run_vllm_services.sh
@@ -118,19 +138,19 @@ bash scripts/dist_run_vllm_services.sh
 
 In **Terminal 2**, once all workers print `vLLM + SimplerEnv worker ready`, start DeepSpeed GRPO training (default: GPUs `0,1,2,3`, 4 processes):
 ```bash
-MODEL_PATH=/path/to/Qwen2.5-VL-7B-sft-simpler \
+MODEL_PATH=./outputs/qwen2.5_vl_7b_sft_simpler \
 OUTPUT_DIR=./outputs/qwen2.5_vl_7b_grpo_move_near \
 SIMPLER_ENV_NAMES="google_robot_move_near_v0" \
 TRAIN_GPUS=0,1,2,3 NPROC_PER_NODE=4 \
 bash scripts/train_vlm_simpler.sh
 ```
 
-#### Common Training Overrides
+#### Common GRPO Training Overrides
 - **Multiple tasks**: `SIMPLER_ENV_NAMES="google_robot_pick_coke_can,google_robot_move_near_v0,google_robot_open_drawer"`
 - **Disable W&B**: `DISABLE_WANDB=true` (or `WANDB_MODE=offline`)
 - **Rollout turns / group size**: `TRY_MAX_NUM=5 NUM_GENERATIONS=8 GRAD_ACCUM=8 LEARNING_RATE=4e-6`
 
-### 3. Evaluation
+### 4. Evaluation
 
 **Option A — Standalone Single-GPU Evaluation** (simplest, no worker IPC needed):
 ```bash
