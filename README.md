@@ -110,6 +110,15 @@ python scripts/generate_sft_data.py \
 
 Each rollout is saved to `./outputs/sft_data/<ep_idx>.json` (multi-turn `system` / `user` / `assistant` messages) with corresponding RGB frames under `./outputs/sft_data/img/`.
 
+Alternatively, you can synthesize **physics-verified successful multi-turn geometric CoT rollouts** directly inside SimplerEnv without external API keys (filtering strictly to `done=True` grasps with perpendicular SVD gripper `binormal` alignment):
+```bash
+python scripts/collect_simpler_sft_rollouts.py \
+    --save_dir ./outputs/sft_data \
+    --target_episodes 16 \
+    --start_seed 100 \
+    --max_seed 119
+```
+
 ### 2. Stage 2 — Multi-Turn SFT Warm-Start Training
 
 Fine-tune `Qwen2.5-VL-7B-Instruct` on the generated multi-turn trajectories with assistant-only cross-entropy loss (`src/open_r1/sft_vlm.py`), so the policy reliably outputs `<think>...</think><answer>...ACTION: np.array([...])...</answer>` before online RL:
@@ -122,7 +131,7 @@ TRAIN_GPUS=0,1,2,3 NPROC_PER_NODE=4 \
 bash scripts/train_sft_simpler.sh
 ```
 
-Common SFT overrides: `LEARNING_RATE=1e-5`, `NUM_EPOCHS=3`, `GRAD_ACCUM=4`, `MAX_LENGTH=4096`, `ATTN_IMPL=sdpa` (if `flash_attention_2` is unavailable).
+Common SFT overrides: `LEARNING_RATE=1e-5`, `NUM_EPOCHS=3`, `GRAD_ACCUM=4`, `MAX_LENGTH=4096`, `ATTN_IMPL=sdpa` (if `flash_attention_2` is unavailable). For single-GPU LoRA SFT with automatic `merge_and_unload()` export to a standalone vLLM-compatible checkpoint, pass `--use_lora true --lora_r 16 --lora_alpha 32 --learning_rate 8e-5 --num_train_epochs 4` to `src/open_r1/sft_vlm.py`.
 
 ### 3. Stage 3 — Multi-Step Online GRPO Training (Recommended 8-GPU Split)
 
