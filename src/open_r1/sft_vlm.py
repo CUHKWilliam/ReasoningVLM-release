@@ -11,6 +11,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -51,6 +52,18 @@ class SFTDataArguments:
     attn_implementation: str = field(
         default="flash_attention_2",
         metadata={"help": "Attention implementation (flash_attention_2, sdpa, or eager)."},
+    )
+    use_lora: bool = field(
+        default=False,
+        metadata={"help": "Use LoRA SFT and merge_and_unload() into a standalone HF checkpoint for vLLM."},
+    )
+    lora_r: int = field(
+        default=16,
+        metadata={"help": "LoRA rank when --use_lora is enabled."},
+    )
+    lora_alpha: int = field(
+        default=32,
+        metadata={"help": "LoRA alpha when --use_lora is enabled."},
     )
 
 
@@ -169,8 +182,7 @@ class Qwen25VLSFTCollator:
             text=texts,
             images=image_inputs if image_inputs else None,
             padding=True,
-            truncation=True,
-            max_length=self.max_length,
+            truncation=False,
             return_tensors="pt",
         )
         labels = self._mask_non_assistant(model_inputs["input_ids"])
@@ -195,6 +207,25 @@ def main() -> None:
         torch_dtype=torch.bfloat16 if training_args.bf16 else torch.float16,
         attn_implementation=data_args.attn_implementation,
     )
+    if hasattr(model, "visual"):
+        for p in model.visual.parameters():
+            p.requires_grad = False
+    if training_args.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+
+    if data_args.use_lora:
+        from peft import LoraConfig, get_peft_model
+
+        lora_cfg = LoraConfig(
+            r=data_args.lora_r,
+            lora_alpha=data_args.lora_alpha,
+            lora_dropout=0.05,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+        model = get_peft_model(model, lora_cfg)
+        model.print_trainable_parameters()
 
     dataset = SimplerSFTDataset(data_args.data_dir)
     collator = Qwen25VLSFTCollator(processor=processor, max_length=data_args.max_length)
@@ -207,8 +238,24 @@ def main() -> None:
         processing_class=processor,
     )
     trainer.train()
-    trainer.save_model(training_args.output_dir)
-    processor.save_pretrained(training_args.output_dir)
+
+    if data_args.use_lora:
+        if trainer.is_world_process_zero():
+            os.makedirs(training_args.output_dir, exist_ok=True)
+            unwrapped = trainer.accelerator.unwrap_model(trainer.model)
+            merged = unwrapped.merge_and_unload()
+            merged.save_pretrained(training_args.output_dir, safe_serialization=True)
+            processor.save_pretrained(training_args.output_dir)
+            if os.path.isdir(data_args.model_name_or_path):
+                for fname in os.listdir(data_args.model_name_or_path):
+                    if fname.endswith(".json") and not os.path.exists(os.path.join(training_args.output_dir, fname)):
+                        shutil.copy2(
+                            os.path.join(data_args.model_name_or_path, fname),
+                            os.path.join(training_args.output_dir, fname),
+                        )
+    else:
+        trainer.save_model(training_args.output_dir)
+        processor.save_pretrained(training_args.output_dir)
 
 
 if __name__ == "__main__":

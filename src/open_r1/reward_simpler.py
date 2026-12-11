@@ -4,14 +4,13 @@ import base64
 import os
 import re
 from io import BytesIO
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 import simpler_env
 from PIL import Image
 from scipy.spatial.transform import Rotation as R
-from simpler_env.utils.env.observation_utils import get_image_from_maniskill2_obs_dict
 from simpler_env.utils.env.observation_utils import get_image_from_maniskill2_obs_dict
 
 DEFAULT_SIMPLER_ENVS = ["google_robot_move_near_v0"]
@@ -378,7 +377,8 @@ def get_reward_from_env(env, action_list: Sequence[np.ndarray], max_step_cnt: in
     final_reward = 0.0
     done = False
     frames = []
-    obs, _, _, _, _ = env.step(np.zeros(7, dtype=np.float64))
+    info = {}
+    obs, _, _, _, info = env.step(np.zeros(7, dtype=np.float64))
 
     for raw_target in action_list:
         target = np.array(raw_target, dtype=np.float64).copy()
@@ -389,7 +389,7 @@ def get_reward_from_env(env, action_list: Sequence[np.ndarray], max_step_cnt: in
                 if target[5] > 0:
                     target[3:6] *= -1.0
                 delta_action, achieved = calculate_delta_action(env, target)
-                obs, dense_reward, done, _, _ = env.step(delta_action)
+                obs, dense_reward, done, truncated, info = env.step(delta_action)
                 step_cnt += 1
                 final_reward = float(dense_reward)
             except Exception as exc:
@@ -402,6 +402,11 @@ def get_reward_from_env(env, action_list: Sequence[np.ndarray], max_step_cnt: in
                 break
 
     env.last_frames = frames
+    env.last_info = {
+        k: (bool(v) if isinstance(v, (bool, np.bool_)) else float(v) if isinstance(v, (int, float, np.number)) else str(v))
+        for k, v in (info or {}).items()
+        if k != "episode_stats"
+    }
     updated_prompt = prepare_prompt(env, env.get_language_instruction(), update=True)
     return done, final_reward, extract_rgb_from_obs(env, obs), updated_prompt
 
@@ -414,22 +419,36 @@ def init_mixed_env_with_variants(
     env_name_idx: int = 0,
     process_index: int = 0,
     env_names: Optional[Sequence[str]] = None,
+    seed: Optional[int] = None,
+    reuse_env: Optional[Any] = None,
 ):
-    """Create and reset a SimplerEnv task instance and return initial RGB and prompt."""
+    """Create (or reuse) and reset a SimplerEnv task instance and return initial RGB and prompt."""
     if scene is not None:
         env_name = scene
     else:
         env_name_list = sorted(get_active_env_names(env_names))
         env_name = env_name_list[env_name_idx % len(env_name_list)]
 
-    env = simpler_env.make(env_name)
-    env.env_name = env_name
-    print(f"Created SimplerEnv '{env_name}' on process {process_index}")
+    if reuse_env is not None and getattr(reuse_env, "env_name", None) == env_name:
+        env = reuse_env
+        print(f"Reusing SimplerEnv '{env_name}' on process {process_index} (seed={seed})")
+    else:
+        if reuse_env is not None:
+            try:
+                reuse_env.close()
+            except Exception:
+                pass
+        env = simpler_env.make(env_name)
+        env.env_name = env_name
+        print(f"Created SimplerEnv '{env_name}' on process {process_index} (seed={seed})")
 
     obs = None
-    num_resets = max(1, int(env_idx))
-    for _ in range(num_resets):
-        obs, _ = env.reset()
+    if seed is not None:
+        obs, _ = env.reset(seed=int(seed))
+    else:
+        num_resets = max(1, int(env_idx))
+        for _ in range(num_resets):
+            obs, _ = env.reset()
 
     env_spec = env.spec.id.lower()
     if not any(k in env_spec for k in ("eggplant", "cube", "carrot", "spoon")):
