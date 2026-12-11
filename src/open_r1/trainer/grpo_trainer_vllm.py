@@ -14,6 +14,7 @@
 """Multi-step online GRPO trainer for Qwen2/Qwen2.5-VL in SimplerEnv."""
 
 import copy
+import json
 import os
 import pickle
 import textwrap
@@ -36,6 +37,7 @@ from PIL import Image
 from qwen_vl_utils import process_vision_info
 from transformers import (
     AriaForConditionalGeneration,
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForSequenceClassification,
     AutoProcessor,
@@ -155,6 +157,8 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         if hasattr(model, "visual"):
             set_requires_grad(model.visual.parameters(), False)
+        if args.gradient_checkpointing and hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
 
         # Reference model
         if is_deepspeed_zero3_enabled():
@@ -166,13 +170,14 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         # Processing class
         if processing_class is None:
-            if "Qwen2.5" in model_id and "VL" in model_id:
+            cfg_type = getattr(model.config, "model_type", "")
+            if ("Qwen2.5" in model_id and "VL" in model_id) or cfg_type == "qwen2_5_vl":
                 processing_class = AutoProcessor.from_pretrained(
                     model_id, max_pixels=max_pixels, min_pixels=min_pixels
                 )
                 processing_class.pad_token_id = processing_class.tokenizer.pad_token_id
                 processing_class.eos_token_id = processing_class.tokenizer.eos_token_id
-                if "Qwen" in model_id:
+                if hasattr(processing_class, "image_processor"):
                     processing_class.image_processor.max_pixels = max_pixels
                     processing_class.image_processor.min_pixels = min_pixels
             else:
@@ -275,7 +280,12 @@ class Qwen2VLGRPOTrainer(Trainer):
 
     @staticmethod
     def _load_model(model_id: str, model_init_kwargs: dict):
-        if "Qwen2.5" in model_id and "VL" in model_id:
+        cfg_type = ""
+        try:
+            cfg_type = getattr(AutoConfig.from_pretrained(model_id, trust_remote_code=True), "model_type", "")
+        except Exception:
+            pass
+        if ("Qwen2.5" in model_id and "VL" in model_id) or cfg_type == "qwen2_5_vl":
             return Qwen2_5_VLForConditionalGeneration.from_pretrained(
                 model_id, torch_dtype=torch.bfloat16, **model_init_kwargs
             )
@@ -371,31 +381,36 @@ class Qwen2VLGRPOTrainer(Trainer):
         prompt0 = None
         env_name = self.env_names[0]
 
+        export_dir = os.getenv("GRPO_EXPORT_DIR", "").strip()
+        group_seeds_env = os.getenv("GRPO_GROUP_SEEDS", "").strip()
+        group_seed_env = os.getenv("GRPO_GROUP_SEED", "").strip()
+        if group_seeds_env:
+            seed_list = [int(s.strip()) for s in group_seeds_env.split(",") if s.strip()]
+            step_idx_for_seed = int(getattr(self, "_export_cnt", 0))
+            shared_seed = seed_list[step_idx_for_seed % len(seed_list)]
+        elif group_seed_env:
+            shared_seed = int(group_seed_env)
+        else:
+            shared_seed = 42 if export_dir else None
+
         for i in range(local_batch_size):
             x = inputs[0]
             delta_x, delta_y = x["delta_x"], x["delta_y"]
+            init_kwargs = {
+                "delta_x": delta_x,
+                "delta_y": delta_y,
+                "env_idx": x["env_idx"],
+                "env_name_idx": x["env_name_idx"],
+                "process_index": self.accelerator.process_index,
+                "env_names": self.env_names,
+            }
+            if shared_seed is not None:
+                init_kwargs["seed"] = shared_seed
             if not self.distributed_env:
-                env, image, instruction, text, env_name = init_mixed_env_with_variants(
-                    delta_x=delta_x,
-                    delta_y=delta_y,
-                    env_idx=x["env_idx"],
-                    env_name_idx=x["env_name_idx"],
-                    process_index=self.accelerator.process_index,
-                    env_names=self.env_names,
-                )
+                env, image, instruction, text, env_name = init_mixed_env_with_variants(**init_kwargs)
                 env_list[i] = env
             else:
-                image, instruction, text, env_name = self.request_service(
-                    "init_env",
-                    {
-                        "delta_x": delta_x,
-                        "delta_y": delta_y,
-                        "env_idx": x["env_idx"],
-                        "env_name_idx": x["env_name_idx"],
-                        "process_index": self.accelerator.process_index,
-                        "env_names": self.env_names,
-                    },
-                )
+                image, instruction, text, env_name = self.request_service("init_env", init_kwargs)
             print(
                 f"env_name:{env_name}, env_name_idx:{x['env_name_idx']}, "
                 f"env_idx:{x['env_idx']} at process {self.accelerator.process_index}"
@@ -407,6 +422,7 @@ class Qwen2VLGRPOTrainer(Trainer):
         rewards = [0.0 for _ in range(self.num_generations)]
         dones = [False for _ in range(local_batch_size)]
         multiround_messages = [copy.deepcopy(prompt0) for _ in range(local_batch_size)]
+        agent_turn_logs = [[] for _ in range(local_batch_size)]
 
         for try_idx in range(self.try_max_num):
             all_inputs_vllm = []
@@ -465,6 +481,15 @@ class Qwen2VLGRPOTrainer(Trainer):
                     )
 
                 latest_images[batch_id] = image
+                agent_turn_logs[batch_id].append(
+                    {
+                        "turn": try_idx + 1,
+                        "completion": completion,
+                        "actions": [[round(float(v), 4) for v in a] for a in actions],
+                        "done": bool(done),
+                        "dense_reward": float(dense_reward),
+                    }
+                )
                 pil_img = Image.fromarray(image).resize((280, 280))
                 multiround_messages[batch_id].append({"role": "assistant", "content": completion})
 
@@ -648,6 +673,71 @@ class Qwen2VLGRPOTrainer(Trainer):
             self.envs_average_rewards.setdefault(env_name, []).append(rewards_tensor.mean().item())
             for name, hist in self.envs_average_rewards.items():
                 self._metrics[name] = [float(np.mean(hist[-5:])) if hist else 0.0]
+            if export_dir and self.distributed_env and self.accelerator.num_processes == 1:
+                self._export_cnt = getattr(self, "_export_cnt", 0) + 1
+                iter_num = self._export_cnt
+                media_meta = self.request_service(
+                    "export_group_media", {"export_dir": export_dir, "iter_num": iter_num}
+                )
+                mean_tok_logps = [
+                    float(
+                        (
+                            (per_token_logps[b] * completion_mask[b]).sum()
+                            / (completion_mask[b].sum() + 1e-8)
+                        ).item()
+                    )
+                    for b in range(local_batch_size)
+                ]
+                lp_arr = np.array(mean_tok_logps, dtype=np.float64)
+                lp_exp = np.exp(np.clip(lp_arr - lp_arr.max(), -20.0, 0.0))
+                group_probs = (lp_exp / (lp_exp.sum() + 1e-12)).tolist()
+                agents_export = []
+                for b in range(local_batch_size):
+                    m = media_meta[b] if b < len(media_meta) else {}
+                    agents_export.append(
+                        {
+                            "id": f"Agent {b + 1}",
+                            "turns": agent_turn_logs[b],
+                            "done": bool(dones[b]),
+                            "len_reward": float(len_rewards[b].item()),
+                            "reward": float(rewards_tensor[b].item()),
+                            "advantage": float(advantages[b].item()),
+                            "token_count": int(completion_mask[b].sum().item()),
+                            "mean_token_logp": round(mean_tok_logps[b], 4),
+                            "group_rel_prob": round(float(group_probs[b]), 4),
+                            "physics_frames": m.get("physics_frames", 0),
+                            "last_info": m.get("last_info", {}),
+                            "start_img": m.get("start_img", ""),
+                            "exec_video": m.get("exec_video", ""),
+                            "end_img": m.get("end_img", ""),
+                        }
+                    )
+                iter_record = {
+                    "iter": iter_num,
+                    "global_step": int(self.state.global_step),
+                    "weight_synced_from_prev_step": bool(self.state.global_step > 0),
+                    "env_name": media_meta[0].get("env_name", env_name) if media_meta else env_name,
+                    "instruction": media_meta[0].get("instruction", "") if media_meta else "",
+                    "seed": shared_seed,
+                    "mean_reward": float(rewards_tensor.mean().item()),
+                    "std_reward": float(std_grouped_rewards[0].item()) if len(std_grouped_rewards) else 0.0,
+                    "loss": float(loss.detach().cpu().item()),
+                    "entropy": float(self._metrics["entropy"][-1]),
+                    "agents": agents_export,
+                }
+                os.makedirs(export_dir, exist_ok=True)
+                manifest_path = os.path.join(export_dir, "grpo_real_rollouts.json")
+                existing = {"model": str(self.model_id), "num_generations": self.num_generations, "try_max_num": self.try_max_num, "iters": []}
+                if os.path.exists(manifest_path):
+                    try:
+                        with open(manifest_path, "r", encoding="utf-8") as mf:
+                            existing = json.load(mf)
+                    except Exception:
+                        pass
+                existing["iters"].append(iter_record)
+                with open(manifest_path, "w", encoding="utf-8") as mf:
+                    json.dump(existing, mf, indent=2, ensure_ascii=False)
+                print(f"[GRPO_EXPORT] Saved real 4-agent iteration {iter_num} to {manifest_path}")
 
         self.inner_cnt += 1
         return loss
